@@ -42,6 +42,8 @@ DEFAULT_PREPARED_DIR = REPO_ROOT / "runs" / "prepared" / "paper_v1"
 PREPARED_SCHEMA_VERSION = "hpat-prepared-data-v1"
 REPRO_MANIFEST_SCHEMA_VERSION = "hpat-repro-manifest-v1"
 VERIFICATION_SCHEMA_VERSION = "hpat-repro-verification-v1"
+REFERENCE_VERIFICATION_SCHEMA_VERSION = "hpat-reference-verification-v1"
+REFERENCE_COMPARISON_SCHEMA_VERSION = "hpat-reference-comparison-v1"
 FREEZE_SCHEMA_VERSION = "hpat-repro-freeze-v1"
 
 PAPER_SAMPLE_COUNT = 1024
@@ -727,7 +729,11 @@ def _package_versions(names: Iterable[str]) -> dict[str, str]:
 
 
 def _output_records(run_dir: pathlib.Path) -> list[dict[str, Any]]:
-    excluded_names = {"repro_manifest.json", "verification_report.json"}
+    excluded_names = {
+        "repro_manifest.json",
+        "verification_report.json",
+        "reference_comparison_report.json",
+    }
     records: list[dict[str, Any]] = []
     for path in sorted(run_dir.rglob("*")):
         if not path.is_file() or path.name in excluded_names:
@@ -739,7 +745,13 @@ def _output_records(run_dir: pathlib.Path) -> list[dict[str, Any]]:
     return records
 
 
-def _canonical_output_record(run_dir: pathlib.Path, records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def canonical_output_record(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Build the stable digest used to compare scientific run outputs.
+
+    Only canonical CSV and NPZ outputs participate. Per-sample floating-point
+    confidence details remain integrity-checked, but are intentionally excluded
+    from the cross-run digest because sub-decision MPS values may vary slightly.
+    """
     noncanonical_paths = {"raw/nonideality_prediction_topk_margin.csv"}
     excluded = [
         {
@@ -770,6 +782,14 @@ def _canonical_output_record(run_dir: pathlib.Path, records: Sequence[Mapping[st
         "files": scientific,
         "excluded_diagnostics": excluded,
     }
+
+
+def _canonical_output_record(
+    _run_dir: pathlib.Path, records: Sequence[Mapping[str, Any]]
+) -> dict[str, Any]:
+    """Backward-compatible wrapper for the original private helper."""
+
+    return canonical_output_record(records)
 
 
 def _script_command(
@@ -1511,6 +1531,320 @@ def write_verification_report(run_dir: pathlib.Path) -> dict[str, Any]:
     return report
 
 
+def _safe_archive_name(name: str) -> pathlib.PurePosixPath:
+    """Validate an archive member name before using it as a logical path."""
+
+    path = pathlib.PurePosixPath(name)
+    if path.is_absolute() or not path.parts or ".." in path.parts:
+        raise ReproducibilityError(f"Unsafe reference archive member: {name}")
+    return path
+
+
+def _reference_archive_payloads(
+    reference: pathlib.Path,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Read a sanitized reference archive without extracting it to disk."""
+
+    payloads: dict[str, bytes] = {}
+    manifest_names: list[str] = []
+    try:
+        archive = tarfile.open(reference, mode="r:*")
+    except (tarfile.TarError, OSError) as exc:
+        raise ReproducibilityError(f"Could not read reference archive: {reference.name}") from exc
+    with archive:
+        regular_members = [member for member in archive.getmembers() if member.isfile()]
+        unsafe = [member.name for member in archive.getmembers() if member.issym() or member.islnk()]
+        if unsafe:
+            raise ReproducibilityError("Reference archive contains links: " + ", ".join(unsafe))
+        for member in regular_members:
+            logical = _safe_archive_name(member.name)
+            if logical.name == "repro_manifest.json":
+                manifest_names.append(logical.as_posix())
+        if len(manifest_names) != 1:
+            raise ReproducibilityError(
+                "Reference archive must contain exactly one repro_manifest.json"
+            )
+        manifest_name = manifest_names[0]
+        root = pathlib.PurePosixPath(manifest_name).parent
+        for member in regular_members:
+            logical = _safe_archive_name(member.name)
+            try:
+                relative = logical.relative_to(root).as_posix()
+            except ValueError as exc:
+                raise ReproducibilityError(
+                    f"Reference archive member is outside the package root: {member.name}"
+                ) from exc
+            if relative in payloads:
+                raise ReproducibilityError(f"Duplicate reference archive member: {relative}")
+            extracted = archive.extractfile(member)
+            if extracted is None:
+                raise ReproducibilityError(f"Could not read reference archive member: {relative}")
+            payloads[relative] = extracted.read()
+    try:
+        manifest = json.loads(payloads["repro_manifest.json"].decode("utf-8"))
+    except (KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ReproducibilityError("Reference archive manifest is not valid UTF-8 JSON") from exc
+    if not isinstance(manifest, dict):
+        raise ReproducibilityError("Reference archive manifest must be a JSON object")
+    return manifest, payloads
+
+
+def _reference_directory_payloads(
+    reference: pathlib.Path,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Read an extracted reference package using its manifest as the root."""
+
+    candidates = sorted(reference.rglob("repro_manifest.json"))
+    if len(candidates) != 1:
+        raise ReproducibilityError(
+            "Reference directory must contain exactly one repro_manifest.json"
+        )
+    root = candidates[0].parent
+    payloads = {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and not path.is_symlink()
+    }
+    manifest = load_json(candidates[0])
+    return manifest, payloads
+
+
+def _load_reference_manifest(reference: pathlib.Path) -> dict[str, Any]:
+    """Load a reference manifest from JSON, a tar archive, or an extracted package."""
+
+    reference = reference.resolve()
+    if reference.is_dir():
+        manifest, _ = _reference_directory_payloads(reference)
+        return manifest
+    if reference.suffix.lower() == ".json":
+        return load_json(reference)
+    manifest, _ = _reference_archive_payloads(reference)
+    return manifest
+
+
+def verify_reference_archive(reference: pathlib.Path) -> dict[str, Any]:
+    """Verify that a sanitized Release archive is complete and self-consistent."""
+
+    reference = reference.resolve()
+    if reference.is_dir():
+        manifest, payloads = _reference_directory_payloads(reference)
+    elif reference.is_file() and reference.suffix.lower() != ".json":
+        manifest, payloads = _reference_archive_payloads(reference)
+    else:
+        raise ReproducibilityError(
+            "Reference verification requires a Release archive or its extracted directory"
+        )
+
+    checks: list[dict[str, Any]] = []
+    shape_errors = _validate_repro_manifest_shape(manifest)
+    checks.append(
+        _check("manifest_schema", not shape_errors, "; ".join(shape_errors) or "schema complete")
+    )
+
+    output_errors: list[str] = []
+    recorded_paths: set[str] = set()
+    for record in manifest.get("outputs", []):
+        if not isinstance(record, dict):
+            continue
+        relative = str(record.get("path", ""))
+        try:
+            logical = _safe_archive_name(relative).as_posix()
+        except ReproducibilityError as exc:
+            output_errors.append(str(exc))
+            continue
+        recorded_paths.add(logical)
+        payload = payloads.get(logical)
+        if payload is None:
+            output_errors.append(f"missing output: {logical}")
+            continue
+        if len(payload) != record.get("bytes"):
+            output_errors.append(f"size mismatch: {logical}")
+        if sha256_bytes(payload) != record.get("sha256"):
+            output_errors.append(f"SHA-256 mismatch: {logical}")
+    actual_paths = set(payloads) - {"repro_manifest.json"}
+    unrecorded = sorted(actual_paths - recorded_paths)
+    missing_records = sorted(recorded_paths - actual_paths)
+    if unrecorded:
+        output_errors.append("unrecorded package files: " + ", ".join(unrecorded))
+    if missing_records:
+        output_errors.append("manifest-only package files: " + ", ".join(missing_records))
+    checks.append(
+        _check(
+            "packaged_output_hashes",
+            not output_errors,
+            "; ".join(output_errors) or "all packaged output hashes match",
+        )
+    )
+
+    expected_canonical = canonical_output_record(manifest.get("outputs", []))
+    canonical_ok = manifest.get("canonical_outputs") == expected_canonical
+    checks.append(
+        _check(
+            "packaged_canonical_digest",
+            canonical_ok,
+            "sanitized package digest matches"
+            if canonical_ok
+            else "sanitized package digest is missing or changed",
+        )
+    )
+    comparison = manifest.get("reference_comparison")
+    comparison_ok = (
+        isinstance(comparison, dict)
+        and comparison.get("schema_version") == REFERENCE_COMPARISON_SCHEMA_VERSION
+        and isinstance(comparison.get("canonical_outputs"), dict)
+        and bool(comparison["canonical_outputs"].get("sha256"))
+    )
+    checks.append(
+        _check(
+            "full_reference_digest",
+            comparison_ok,
+            "full canonical reference digest is present"
+            if comparison_ok
+            else "full canonical reference digest is missing",
+        )
+    )
+    status = "Green" if all(check["passed"] for check in checks) else "Red"
+    return {
+        "schema_version": REFERENCE_VERIFICATION_SCHEMA_VERSION,
+        "status": status,
+        "reference": reference.name,
+        "manifest_sha256": sha256_bytes(canonical_json_bytes(manifest)),
+        "packaged_file_count": len(payloads),
+        "checks": checks,
+        "errors": [check["detail"] for check in checks if not check["passed"]],
+    }
+
+
+def compare_run_to_reference(run_dir: pathlib.Path, reference: pathlib.Path) -> dict[str, Any]:
+    """Compare a verified full paper run with the immutable reference digest."""
+
+    run_dir = run_dir.resolve()
+    reference = reference.resolve()
+    run_report = verify_run(run_dir)
+    run_manifest = load_json(run_dir / "repro_manifest.json")
+    reference_manifest = _load_reference_manifest(reference)
+    comparison_record = reference_manifest.get("reference_comparison", {})
+    expected_canonical = (
+        comparison_record.get("canonical_outputs")
+        if isinstance(comparison_record, dict)
+        else None
+    ) or reference_manifest.get("canonical_outputs", {})
+    observed_canonical = run_manifest.get("canonical_outputs", {})
+
+    expected_files = {
+        str(record.get("path")): record
+        for record in expected_canonical.get("files", [])
+        if isinstance(record, dict)
+    }
+    observed_files = {
+        str(record.get("path")): record
+        for record in observed_canonical.get("files", [])
+        if isinstance(record, dict)
+    }
+    file_differences: list[dict[str, Any]] = []
+    for path in sorted(set(expected_files) | set(observed_files)):
+        expected = expected_files.get(path)
+        observed = observed_files.get(path)
+        if expected != observed:
+            file_differences.append(
+                {
+                    "path": path,
+                    "expected": expected,
+                    "observed": observed,
+                }
+            )
+
+    reference_package_ok = True
+    reference_package_detail = "reference manifest loaded"
+    if not reference.is_file() or reference.suffix.lower() != ".json":
+        package_report = verify_reference_archive(reference)
+        reference_package_ok = package_report["status"] == "Green"
+        reference_package_detail = (
+            "reference package self-verifies"
+            if reference_package_ok
+            else "; ".join(package_report["errors"])
+        )
+
+    config_match = (
+        run_manifest.get("config", {}).get("sha256")
+        == reference_manifest.get("config", {}).get("sha256")
+    )
+    subset_match = (
+        run_manifest.get("data", {}).get("subset_sha256")
+        == reference_manifest.get("data", {}).get("subset_sha256")
+    )
+    canonical_match = (
+        bool(expected_canonical.get("sha256"))
+        and observed_canonical.get("sha256") == expected_canonical.get("sha256")
+        and not file_differences
+    )
+
+    checks = [
+        _check(
+            "run_release_ready",
+            bool(run_report.get("release_ready")),
+            "full paper run passes all release gates"
+            if run_report.get("release_ready")
+            else "; ".join(run_report.get("errors", [])),
+        ),
+        _check("reference_package", reference_package_ok, reference_package_detail),
+        _check(
+            "profile",
+            run_manifest.get("profile") == reference_manifest.get("profile") == "paper",
+            f"run/reference profiles: {run_manifest.get('profile')}/{reference_manifest.get('profile')}",
+        ),
+        _check(
+            "config_sha256",
+            config_match,
+            "config snapshots match" if config_match else "config snapshot hashes differ",
+        ),
+        _check(
+            "subset_sha256",
+            subset_match,
+            "fixed sample subsets match" if subset_match else "fixed sample subset hashes differ",
+        ),
+        _check(
+            "canonical_backend",
+            run_manifest.get("backend", {}).get("selected") == "mps"
+            and run_manifest.get("backend", {}).get("fallback_used") is False,
+            "MPS selected with no fallback",
+        ),
+        _check(
+            "canonical_output_digest",
+            canonical_match,
+            "canonical output digest and file inventory match"
+            if canonical_match
+            else (
+                "canonical output digest differs; "
+                f"{len(file_differences)} file inventory difference(s)"
+            ),
+        ),
+    ]
+    match = all(check["passed"] for check in checks)
+    return {
+        "schema_version": REFERENCE_COMPARISON_SCHEMA_VERSION,
+        "status": "Green" if match else "Red",
+        "match": match,
+        "reference": reference.name,
+        "reference_manifest_sha256": sha256_bytes(canonical_json_bytes(reference_manifest)),
+        "expected_canonical_sha256": expected_canonical.get("sha256", ""),
+        "observed_canonical_sha256": observed_canonical.get("sha256", ""),
+        "checks": checks,
+        "file_differences": file_differences,
+        "errors": [check["detail"] for check in checks if not check["passed"]],
+    }
+
+
+def write_reference_comparison_report(
+    run_dir: pathlib.Path, reference: pathlib.Path, output: pathlib.Path | None = None
+) -> dict[str, Any]:
+    """Compare a run and write the reviewer-facing machine-readable report."""
+
+    report = compare_run_to_reference(run_dir, reference)
+    write_json(output or (run_dir / "reference_comparison_report.json"), report)
+    return report
+
+
 def _reference_member(relative: str) -> bool:
     if relative in {"config_snapshot.json", "repro_manifest.json", "inputs/subset.csv"}:
         return True
@@ -1567,7 +1901,7 @@ def freeze_run(
     *,
     run_dir: pathlib.Path,
     output_dir: pathlib.Path,
-    version: str = "v1.0.0",
+    version: str = "v1.0.1",
 ) -> dict[str, Any]:
     """Freeze a verified canonical run into a small reference tree and release archive."""
 
