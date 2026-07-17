@@ -5,6 +5,7 @@ import hashlib
 import json
 import pathlib
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -16,6 +17,12 @@ if str(SCRIPTS) not in sys.path:
 
 from audit_public_release import audit_file_set, audit_public_release  # noqa: E402
 from freeze_repro_release import REPORT_NAMES, freeze_release  # noqa: E402
+from hpat_eval.reproducibility import (  # noqa: E402
+    REPRO_MANIFEST_SCHEMA_VERSION,
+    canonical_output_record,
+    sha256_file,
+    verify_reference_archive,
+)
 
 
 def _write_json(path: pathlib.Path, payload: object) -> None:
@@ -66,16 +73,6 @@ class ReleaseFreezeTests(unittest.TestCase):
         _write_json(
             run_dir / "config_snapshot.json",
             {"reproducibility": {"nonideality": {"effects": effects}}},
-        )
-        _write_json(
-            run_dir / "repro_manifest.json",
-            {
-                "profile": "paper_v1",
-                "artifact_status": "paper_eligible_with_limitations",
-                "backend": {"selected": "mps", "fallback_used": False},
-                "data": {"sample_count": 1024},
-                "randomness": {"repeat_seeds": [1, 2, 3, 4, 5]},
-            },
         )
         _write_json(
             run_dir / "tables" / "p0_readiness_summary.json",
@@ -136,6 +133,45 @@ class ReleaseFreezeTests(unittest.TestCase):
         (raw / "nonideality_prediction_changes.csv").write_text(
             "changed\n0\n", encoding="utf-8", newline="\n"
         )
+        outputs = [
+            {
+                "path": path.relative_to(run_dir).as_posix(),
+                "sha256": sha256_file(path),
+                "bytes": path.stat().st_size,
+            }
+            for path in sorted(run_dir.rglob("*"))
+            if path.is_file() and path.name != "repro_manifest.json"
+        ]
+        _write_json(
+            run_dir / "repro_manifest.json",
+            {
+                "schema_version": REPRO_MANIFEST_SCHEMA_VERSION,
+                "profile": "paper_v1",
+                "run_status": "completed",
+                "artifact_status": "paper_eligible_with_limitations",
+                "git": {"commit": "0" * 40},
+                "config": {
+                    "path": "config_snapshot.json",
+                    "sha256": sha256_file(run_dir / "config_snapshot.json"),
+                },
+                "data": {"sample_count": 1024},
+                "weights": [],
+                "backend": {
+                    "requested": "mps",
+                    "selected": "mps",
+                    "reason": "fixture",
+                    "fallback_used": False,
+                },
+                "runtime": {"python": "3.12.13"},
+                "randomness": {"repeat_seeds": [1, 2, 3, 4, 5]},
+                "numeric": {"precision": "fp32"},
+                "mapping": {"scenario": "reasonable_max"},
+                "commands": [{"script": "fixture", "returncode": 0}],
+                "outputs": outputs,
+                "canonical_outputs": canonical_output_record(outputs),
+                "evidence": {"tier": "local-modelled diagnostic"},
+            },
+        )
         return run_dir, spec
 
     def test_green_freeze_emits_experiment_only_release(self) -> None:
@@ -150,8 +186,19 @@ class ReleaseFreezeTests(unittest.TestCase):
 
             archive = output / "release_assets" / "hpat-artifact-v1.0.0.tar.gz"
             self.assertTrue(archive.is_file())
+            self.assertEqual(verify_reference_archive(archive)["status"], "Green")
             self.assertFalse(any(path.suffix in {".pdf", ".tex", ".npz", ".png"} for path in output.rglob("*")))
             self.assertFalse(any("logits" in path.name for path in output.rglob("*")))
+
+            with tarfile.open(archive, "r:gz") as handle:
+                packaged_manifest = json.load(handle.extractfile("hpat-artifact-v1.0.0/repro_manifest.json"))
+            packaged_paths = {record["path"] for record in packaged_manifest["outputs"]}
+            self.assertNotIn("raw/nonideality_logits_clean.npz", packaged_paths)
+            excluded_paths = {
+                record["path"]
+                for record in packaged_manifest["reference_comparison"]["excluded_outputs"]
+            }
+            self.assertIn("raw/nonideality_logits_clean.npz", excluded_paths)
 
             manifest = json.loads((output / REPORT_NAMES["manifest"]).read_text(encoding="utf-8"))
             self.assertEqual(manifest["status"], "Green")
@@ -161,6 +208,7 @@ class ReleaseFreezeTests(unittest.TestCase):
                 set(result["gate_summary"]["gates"]),
                 {
                     "canonical_run",
+                    "reference_package",
                     "table_schema",
                     "claim_lint",
                     "anonymity_and_size",

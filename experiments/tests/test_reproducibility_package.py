@@ -27,8 +27,10 @@ from hpat_eval.reproducibility import (  # noqa: E402
     PAPER_EVIDENCE_TIER,
     PAPER_REPEAT_SEEDS,
     REPRO_MANIFEST_SCHEMA_VERSION,
+    REFERENCE_COMPARISON_SCHEMA_VERSION,
     ReproducibilityError,
     _output_records,
+    compare_run_to_reference,
     freeze_run,
     load_paper_config,
     prepare_data,
@@ -373,6 +375,23 @@ class ReproducibilityPackageTests(unittest.TestCase):
             report = verify_run(run_dir)
             self.assertTrue(report["valid"], report["errors"])
             self.assertTrue(report["release_ready"], report["errors"])
+
+            reference_manifest = json.loads(json.dumps(manifest))
+            reference_manifest["reference_comparison"] = {
+                "schema_version": REFERENCE_COMPARISON_SCHEMA_VERSION,
+                "canonical_outputs": manifest["canonical_outputs"],
+            }
+            reference_path = root / "reference_manifest.json"
+            write_json(reference_path, reference_manifest)
+            comparison = compare_run_to_reference(run_dir, reference_path)
+            self.assertTrue(comparison["match"], comparison["errors"])
+
+            reference_manifest["reference_comparison"]["canonical_outputs"]["sha256"] = "0" * 64
+            write_json(reference_path, reference_manifest)
+            mismatch = compare_run_to_reference(run_dir, reference_path)
+            self.assertFalse(mismatch["match"])
+            self.assertEqual(mismatch["status"], "Red")
+
             first = root / "freeze-first"
             second = root / "freeze-second"
             first_manifest = freeze_run(run_dir=run_dir, output_dir=first)
@@ -382,7 +401,7 @@ class ReproducibilityPackageTests(unittest.TestCase):
                 second_manifest["release_archive"]["sha256"],
             )
             self.assertTrue((first / "SHA256SUMS").is_file())
-            self.assertEqual(first_manifest["release_archive"]["path"], "hpat-artifact-v1.0.0.tar.gz")
+            self.assertEqual(first_manifest["release_archive"]["path"], "hpat-artifact-v1.0.1.tar.gz")
             self.assertFalse(
                 any(
                     path.lower().endswith((".jpg", ".jpeg", ".png", ".safetensors", ".npz", ".pdf", ".tex"))

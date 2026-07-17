@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hpat-repro"
-version = "1.0.0"
+version = "1.0.1"
 description = "Anonymous reproducibility artifact for bounded HPAT architecture experiments"
 readme = "README.md"
 requires-python = "==3.12.13"

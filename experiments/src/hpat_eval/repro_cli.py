@@ -17,6 +17,8 @@ from .reproducibility import (
     prepare_data,
     run_pipeline,
     sha256_file,
+    verify_reference_archive,
+    write_reference_comparison_report,
     write_verification_report,
 )
 
@@ -36,13 +38,25 @@ PROMOTED_TABLES = (
 )
 
 
+def _release_version() -> str:
+    spec = json.loads(
+        (REPO_ROOT / "experiments" / "config" / "release_spec_v1.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    return str(spec["release_version"])
+
+
 def _path(value: str) -> pathlib.Path:
     return pathlib.Path(value)
 
 
 def _freeze_release(run_dir: pathlib.Path, output_dir: pathlib.Path, version: str) -> dict:
-    if version != "v1.0.0":
-        raise ReproducibilityError("The anonymous release specification is locked to v1.0.0")
+    expected_version = _release_version()
+    if version != expected_version:
+        raise ReproducibilityError(
+            f"The release specification is locked to {expected_version}, not {version}"
+        )
     verification = write_verification_report(run_dir)
     if not verification.get("release_ready"):
         raise ReproducibilityError(
@@ -181,6 +195,23 @@ def build_parser() -> argparse.ArgumentParser:
     verify_parser = subparsers.add_parser("verify", help="verify run schema, hashes, and release gates")
     verify_parser.add_argument("--run-dir", type=_path, required=True)
 
+    verify_reference_parser = subparsers.add_parser(
+        "verify-reference", help="verify a downloaded Release archive before comparison"
+    )
+    verify_reference_parser.add_argument("--reference", type=_path, required=True)
+
+    compare_parser = subparsers.add_parser(
+        "compare", help="compare a complete paper run with the immutable reference results"
+    )
+    compare_parser.add_argument("--run-dir", type=_path, required=True)
+    compare_parser.add_argument("--reference", type=_path, required=True)
+    compare_parser.add_argument(
+        "--output",
+        type=_path,
+        default=None,
+        help="comparison report path (default: RUN_DIR/reference_comparison_report.json)",
+    )
+
     promote_parser = subparsers.add_parser(
         "promote", help="explicitly update canonical reference tables from a verified run"
     )
@@ -191,7 +222,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     freeze_parser.add_argument("--run-dir", type=_path, required=True)
     freeze_parser.add_argument("--output-dir", type=_path, required=True)
-    freeze_parser.add_argument("--version", default="v1.0.0")
+    freeze_parser.add_argument("--version", default=_release_version())
     return parser
 
 
@@ -222,6 +253,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         elif args.command == "verify":
             payload = write_verification_report(args.run_dir)
+        elif args.command == "verify-reference":
+            payload = verify_reference_archive(args.reference)
+        elif args.command == "compare":
+            payload = write_reference_comparison_report(
+                args.run_dir, args.reference, args.output
+            )
         elif args.command == "promote":
             payload = _promote_reference_tables(args.run_dir)
         elif args.command == "freeze":
@@ -233,6 +270,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"status": "error", "error": str(exc)}, indent=2), file=sys.stderr)
         return 1
     print(json.dumps(payload, indent=2, sort_keys=True))
+    if args.command == "verify-reference" and payload.get("status") != "Green":
+        return 1
+    if args.command == "compare" and not payload.get("match"):
+        return 1
+    if args.command == "verify" and not payload.get("valid"):
+        return 1
     return 0
 
 

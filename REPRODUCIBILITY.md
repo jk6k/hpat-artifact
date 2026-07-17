@@ -1,159 +1,146 @@
-# Reproducibility guide
+# Reproducibility and release protocol
 
 ## Scope
 
-This guide reproduces the canonical HPAT mapping, modelled energy, and
-fixed-slice non-ideality experiments. The run of record is a local PyTorch MPS
-run on Apple Silicon. CPU and CUDA runs may be useful comparisons, but cannot
-replace the MPS reference.
+The canonical workflow reproduces HPAT mapping, modelled energy, and
+fixed-slice non-ideality diagnostics. The run of record is local PyTorch MPS
+on Apple Silicon. CPU and CUDA runs are comparisons only.
 
-The repository contains no manuscript, submission PDF, or publication artwork.
-The internal identifiers `paper` and `paper_v1` are retained only to remain
-compatible with the frozen experiment manifests.
+The repository contains no manuscript or publication artwork. The compatibility
+identifiers `paper` and `paper_v1` refer only to the frozen experiment profile.
 
-The artifact does not establish silicon timing/energy, calibrated layout or
-device energy, mobile deployment, production speedup, or full-ImageNet
-robustness.
+## Reviewer workflow
 
-## 1. Prerequisites
+The shortest instructions are in [`docs/REVIEWER_GUIDE.md`](docs/REVIEWER_GUIDE.md).
+The underlying protocol is summarized here.
 
-- macOS on Apple Silicon for the canonical run;
-- Python `3.12.13`;
-- uv `0.9.18`;
-- PyTorch with MPS built and available;
-- network access for the pinned Imagenette archive and timm weights;
-- sufficient local storage for downloaded inputs and outputs.
+### 1. Locked environment
 
 ```bash
+uv python install 3.12.13
 uv sync --locked --extra ml --extra dev
-uv run python -c "import torch; assert torch.backends.mps.is_built(); assert torch.backends.mps.is_available(); print(torch.__version__)"
 ```
+
+Python is locked to 3.12.13, uv to 0.9.18, and core dependencies in `uv.lock`.
+The smoke profile can run on CPU; the canonical profile requires MPS.
+
+### 2. CPU smoke
+
+```bash
+make reviewer-smoke
+```
+
+Generated metadata-free fixtures exercise the complete pipeline without data
+or weight downloads. A smoke run validates installation, isolation,
+serialization, and verification, but not the canonical numbers.
+
+### 3. Fixed inputs
+
+```bash
+make reviewer-prepare
+```
+
+The command verifies pinned archive and weight hashes, then selects 1,024
+Imagenette validation samples without replacement using seed `20260706`.
+Each of ten sorted synsets receives 102 samples; the first four receive one
+additional sample. The ledger records relative paths, labels, and file hashes.
+
+### 4. Canonical run
+
+```bash
+make reviewer-run
+make reviewer-verify
+```
+
+The long stage uses `caffeinate -dimsu`. Warmup is separate from measured
+iterations and MPS is synchronized before timing. The five seeds are
+`20260706` through `20260710`. The manifest records the commit, exact inputs,
+backend, OS, packages, dtype, synchronization, commands, outputs, evidence
+tier, and fallback status.
 
 Do not set `PYTORCH_ENABLE_MPS_FALLBACK=1`. Unsupported operations must fail
-visibly; mixed MPS/CPU execution is not canonical evidence.
+visibly rather than create mixed MPS/CPU evidence.
 
-## 2. CPU smoke validation
-
-The smoke profile uses generated metadata-free fixtures and does not download
-datasets or weights:
+### 5. Reference package and exact comparison
 
 ```bash
-uv run hpat-repro run --profile smoke --device cpu --output-dir runs/smoke
-uv run hpat-repro verify --run-dir runs/smoke
+make reviewer-reference
+make reviewer-compare
 ```
 
-This validates installation, output isolation, manifest serialization, and the
-verification path. It does not reproduce the canonical numerical results.
+The first command downloads and self-verifies the sanitized v1.0.1 Release
+asset. The second requires a release-ready full paper run and compares its
+canonical output digest and file inventory with the frozen full-run digest.
+Success requires `"status": "Green"` and `"match": true`.
 
-## 3. Prepare the fixed data slice
+The cross-run digest includes canonical CSV and NPZ results. The declared
+per-sample top-k margin detail is integrity-checked within each full run but
+excluded from the comparison digest because sub-decision MPS values may vary
+slightly. Categorical changes and canonical tables remain covered.
 
-```bash
-uv run hpat-repro prepare-data --profile paper
-```
+## Output contract
 
-The default output is `runs/prepared/paper_v1/`. The command verifies the
-pinned archive hash and selects 1,024 samples without replacement using seed
-`20260706`. Each of ten lexically sorted synsets receives 102 samples; the
-first four receive one extra sample. The ledger contains relative paths,
-labels, and per-file SHA-256 values.
+Every run directory is write-once. It contains:
 
-Use `--dataset-root` or `--output-dir` for isolated existing inputs. Never
-place dataset images, archives, or pretrained weights in a release commit.
+- a locked configuration snapshot;
+- an input subset ledger for the canonical profile;
+- stage manifests and machine-readable tables;
+- raw diagnostics required by the declared output policy;
+- `repro_manifest.json` with hashes for every output;
+- `verification_report.json` after verification;
+- `reference_comparison_report.json` after comparison.
 
-## 4. Run the canonical experiment
+Run and verify never update tracked reference tables. Changing the backend,
+OS, package set, or input hashes requires a separate output directory and
+cannot overwrite the reference.
 
-```bash
-HPAT_CAFFEINATE_USED=1 caffeinate -dimsu \
-  uv run hpat-repro run \
-  --profile paper \
-  --device mps \
-  --prepared-dir runs/prepared/paper_v1 \
-  --output-dir runs/paper_v1
-```
+## Maintainer-only release operations
 
-Warmup is separate from measured iterations, and MPS is synchronized before
-timing. The manifest records the commit, input hashes, backend, device, OS,
-Python and package versions, seeds, dtype, synchronization policy, and fallback
-status.
+The following commands are not part of reviewer reproduction.
 
-The five experiment seeds are `20260706` through `20260710`. The profile
-covers reasonable-high mapping, energy accounting, and four non-ideality
-effects. Trace collection and module-output diagnostics use fp32; the energy
-ledger uses documented 8-bit nominal unit-cost proxies.
-
-## 5. Verify
-
-```bash
-uv run hpat-repro verify --run-dir runs/paper_v1
-```
-
-Verification checks:
-
-- configuration and input hashes;
-- the 1,024-row, ten-class sample ledger;
-- all five seeds and the expected output inventory;
-- explicit MPS selection with no fallback;
-- LF-normalized deterministic manifests;
-- the declared evidence tier and bounded claim language.
-
-Do not edit outputs manually to satisfy verification.
-
-## 6. Promote reference tables
+### Promote tracked tables
 
 ```bash
 uv run hpat-repro promote --run-dir runs/paper_v1
 ```
 
-Promotion is the explicit operation that updates only the allowlisted canonical
-tables and sample ledger in `tables/`. It does not create manuscript files or
-publication figures. Ordinary run and verify commands never update repository
-reference assets.
+Promotion updates only the allowlisted canonical tables and sample ledger.
+It must follow a release-ready full run.
 
-## 7. Freeze the experiment release
+### Freeze v1.0.1 assets
 
 ```bash
 uv run hpat-repro freeze \
   --run-dir runs/paper_v1 \
-  --output-dir artifacts/reference/v1.0.0
+  --output-dir artifacts/reference/v1.0.1
 ```
 
-The generated reference contains canonical experiment tables, the locked
-configuration, the canonical run manifest, schema and claim audits, anonymity
-audit, commit binding, and `SHA256SUMS`. It also creates a deterministic
-sanitized `release_assets/hpat-artifact-v1.0.0.tar.gz`.
+The freeze output contains table/schema/claim/anonymity audits, commit binding,
+checksums, and `release_assets/hpat-artifact-v1.0.1.tar.gz`. The archive has a
+self-consistent sanitized manifest and a separate immutable full-run digest.
+Dataset images, weights, logits, device traces, host logs, PDF, TeX, and
+publication artwork remain excluded.
 
-Dataset images, weights, logits, top-k margin dumps, device traces, host logs,
-PDF, TeX, and publication artwork remain outside both the repository and
-Release.
-
-## 8. Public package audit
+### Audit the public tree
 
 ```bash
-make release-audit
+make maintainer-release-audit
 ```
 
-The audit enforces the 20 MiB Git file limit, allowlist, required files,
-relative paths, identity scanning, and explicit exclusion of paper/manuscript
-directories plus PDF and TeX files.
-
-Before tagging:
+The audit enforces the 20 MiB Git limit, allowlist, required files, relative
+paths, identity scan, and explicit rejection of manuscript/PDF/TeX material.
+Before tagging, also inspect a fresh `git archive` and verify the generated
+Release package with:
 
 ```bash
-git status --short
-git archive --format=tar HEAD | tar -tf -
+uv run hpat-repro verify-reference \
+  --reference artifacts/reference/v1.0.1/release_assets/hpat-artifact-v1.0.1.tar.gz
 ```
 
-The public history must contain one anonymous root commit. Inspect the archive
-to ensure it contains no datasets, weights, traces, review packets, third-party
-payloads, or publication material.
+## Evidence boundary
 
-## Determinism and comparison runs
-
-On the same locked MPS environment, the canonical scientific-output digest and
-listed per-file hashes must match. The digest excludes the declared
-fine-grained top-k margin diagnostic but covers categorical prediction changes
-and the canonical tables.
-
-Hardware, OS, backend, or package changes can alter floating-point results.
-Such runs must use a separate output directory and cannot overwrite the
-`v1.0.0` reference.
+An exact reproduction remains local/modelled diagnostic evidence. It does not
+establish silicon timing or energy, calibrated layout/device energy,
+author-measured mobile deployment, production speedup, full-ImageNet
+robustness, or cross-platform superiority. P0-E1, P0-E2, and P0-E4 remain
+blocked.

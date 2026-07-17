@@ -2,7 +2,7 @@
 
 Status: frozen artifact policy
 
-Scope: anonymous `v1.0.0` experimental reproducibility release.
+Scope: anonymous `v1.0.1` experimental reproducibility release.
 
 ## Supported artifact results
 

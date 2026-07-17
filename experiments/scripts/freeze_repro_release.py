@@ -4,6 +4,7 @@ import argparse
 import csv
 import gzip
 import hashlib
+import io
 import json
 import pathlib
 import re
@@ -15,6 +16,12 @@ from collections import Counter
 from typing import Any, Iterable, Mapping
 
 from audit_public_release import DEFAULT_MAX_FILE_BYTES, audit_public_release
+from hpat_eval.reproducibility import (
+    REFERENCE_COMPARISON_SCHEMA_VERSION,
+    canonical_json_bytes,
+    canonical_output_record,
+    verify_reference_archive,
+)
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -26,6 +33,7 @@ REPORT_NAMES = {
     "tables": "table_schema_audit.json",
     "claims": "claim_lint.json",
     "anonymity": "anonymity_report.json",
+    "reference": "reference_package_audit.json",
     "gate": "gate_summary.json",
 }
 
@@ -147,23 +155,92 @@ def _write_deterministic_release_asset(
         raise ValueError("No sanitized canonical-run members were selected for the release asset")
     destination = output_dir / "release_assets" / f"hpat-artifact-{version}.tar.gz"
     destination.parent.mkdir(parents=True, exist_ok=True)
+    manifest_payload = _sanitized_release_manifest(run_dir, members)
+    overrides = {"repro_manifest.json": canonical_json_bytes(manifest_payload)}
     with destination.open("wb") as raw_handle:
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw_handle, mtime=0) as gzip_handle:
             with tarfile.open(fileobj=gzip_handle, mode="w", format=tarfile.PAX_FORMAT) as archive:
                 for relative in members:
                     source = run_dir / relative
-                    info = archive.gettarinfo(
-                        str(source), arcname=f"hpat-artifact-{version}/{relative}"
-                    )
+                    override = overrides.get(relative)
+                    if override is None:
+                        info = archive.gettarinfo(
+                            str(source), arcname=f"hpat-artifact-{version}/{relative}"
+                        )
+                    else:
+                        info = tarfile.TarInfo(f"hpat-artifact-{version}/{relative}")
+                        info.size = len(override)
                     info.uid = 0
                     info.gid = 0
                     info.uname = ""
                     info.gname = ""
                     info.mtime = 0
                     info.mode = 0o644
-                    with source.open("rb") as handle:
-                        archive.addfile(info, handle)
+                    if override is None:
+                        with source.open("rb") as handle:
+                            archive.addfile(info, handle)
+                    else:
+                        archive.addfile(info, io.BytesIO(override))
     return destination, members
+
+
+def _sanitized_release_manifest(
+    run_dir: pathlib.Path, members: Iterable[str]
+) -> dict[str, Any]:
+    """Create a self-verifying manifest while preserving the full run digest.
+
+    Large logits and per-sample diagnostics are intentionally absent from the
+    public Release archive. The packaged manifest therefore describes only the
+    included files, while ``reference_comparison`` retains the immutable digest
+    of the complete canonical run for reviewer comparisons.
+    """
+
+    source_path = run_dir / "repro_manifest.json"
+    source = _read_json(source_path)
+    packaged_paths = sorted(set(members) - {"repro_manifest.json"})
+    packaged_outputs = [
+        {
+            "path": relative,
+            "sha256": _sha256(run_dir / relative),
+            "bytes": (run_dir / relative).stat().st_size,
+        }
+        for relative in packaged_paths
+    ]
+    source_outputs = source.get("outputs", [])
+    source_output_paths = {
+        str(record.get("path"))
+        for record in source_outputs
+        if isinstance(record, dict) and record.get("path")
+    }
+    excluded_outputs = [
+        dict(record)
+        for record in source_outputs
+        if isinstance(record, dict) and str(record.get("path")) not in packaged_paths
+    ]
+    missing_from_source = sorted(set(packaged_paths) - source_output_paths)
+    if missing_from_source:
+        raise ValueError(
+            "Release members are absent from the canonical output ledger: "
+            + ", ".join(missing_from_source)
+        )
+    full_canonical = source.get("canonical_outputs")
+    if not isinstance(full_canonical, dict) or not full_canonical.get("sha256"):
+        raise ValueError("Canonical run manifest is missing canonical_outputs")
+
+    sanitized = json.loads(json.dumps(source))
+    sanitized["outputs"] = packaged_outputs
+    sanitized["canonical_outputs"] = canonical_output_record(packaged_outputs)
+    sanitized["reference_comparison"] = {
+        "schema_version": REFERENCE_COMPARISON_SCHEMA_VERSION,
+        "source_manifest_sha256": _sha256(source_path),
+        "canonical_outputs": full_canonical,
+        "excluded_outputs": excluded_outputs,
+        "note": (
+            "Compare a complete reproduced paper run against canonical_outputs. "
+            "Excluded files are not redistributed in this sanitized Release archive."
+        ),
+    }
+    return sanitized
 
 
 def _resolve_named_file(name: str, run_dir: pathlib.Path, repo_root: pathlib.Path) -> pathlib.Path | None:
@@ -524,10 +601,12 @@ def freeze_release(
     if output_dir.exists() and any(output_dir.iterdir()):
         raise ValueError(f"Freeze output must be absent or empty: {output_dir}")
     output_dir.mkdir(parents=True, exist_ok=True)
-    release_version = str(spec.get("release_version", "v1.0.0"))
+    release_version = str(spec.get("release_version", "v1.0.1"))
     release_asset, release_asset_members = _write_deterministic_release_asset(
         run_dir, output_dir, release_version
     )
+    reference_package_audit = verify_reference_archive(release_asset)
+    _write_json(output_dir / REPORT_NAMES["reference"], reference_package_audit)
 
     tables, group_resolution = _collect_required_tables(run_dir, repo_root, spec)
     table_audit = _table_schema_audit(tables, group_resolution, spec)
@@ -560,6 +639,7 @@ def freeze_release(
     def write_gate_and_manifest(anonymity_status: str) -> tuple[str, dict[str, Any]]:
         gates = {
             "canonical_run": canonical_audit["status"],
+            "reference_package": reference_package_audit["status"],
             "table_schema": table_audit["status"],
             "claim_lint": claim_report["status"],
             "anonymity_and_size": anonymity_status,
@@ -635,7 +715,7 @@ def freeze_release(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Freeze the bounded HPAT v1.0.0 experiment release.")
+    parser = argparse.ArgumentParser(description="Freeze the bounded HPAT experiment release.")
     parser.add_argument("--run-dir", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--spec", default=str(DEFAULT_SPEC))
